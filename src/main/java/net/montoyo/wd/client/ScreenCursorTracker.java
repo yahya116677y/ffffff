@@ -1,0 +1,237 @@
+package net.montoyo.wd.client;
+
+import com.mojang.blaze3d.platform.InputConstants;
+import net.minecraft.client.Minecraft;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.phys.Vec3;
+import net.montoyo.wd.client.mcef.MCEFHelper;
+import net.montoyo.wd.network.ScreenInputPayload;
+import net.montoyo.wd.entity.ScreenBlockEntity;
+import net.montoyo.wd.entity.ScreenData;
+import net.montoyo.wd.utilities.data.BlockSide;
+import net.montoyo.wd.utilities.math.Vector2i;
+import org.joml.Vector3d;
+
+public class ScreenCursorTracker {
+
+    public static class CursorInfo {
+        public BlockPos pos;
+        public BlockSide side;
+        public double localX, localY, localZ;
+        public int pixelX, pixelY;
+        public ScreenBlockEntity blockEntity;
+        public ScreenData screenData;
+    }
+
+    private static CursorInfo currentCursor = null;
+    private static long lastMoveTime = 0;
+    private static boolean cursorVisible = true;
+    private static boolean leftButtonPressed = false;
+
+    public static boolean isCursorVisible() {
+        return cursorVisible;
+    }
+
+    public static void toggleCursorVisible() {
+        cursorVisible = !cursorVisible;
+    }
+
+    public static CursorInfo getCurrentCursor() {
+        return currentCursor;
+    }
+
+    public static boolean isScreenFocused() {
+        return currentCursor != null && cursorVisible;
+    }
+
+    public static void update(Minecraft mc) {
+        if (mc.level == null || mc.player == null || !cursorVisible) {
+            if (currentCursor != null) {
+                if (leftButtonPressed) {
+                    releaseLeftButton();
+                }
+                sendMouseLeave(mc);
+            }
+            currentCursor = null;
+            return;
+        }
+
+        // Raycast every tick. This used to be skipped unless the player's rotation changed,
+        // which meant walking around never updated the cursor, and a screen placed while
+        // standing still was never picked up at all - leaving no cursor, clicks falling
+        // through to the block behind, and block breaking un-cancelled. Sending the move to
+        // the browser is still throttled below, so the cost here is a handful of ray-plane
+        // intersections.
+
+        Vec3 origin = mc.player.getEyePosition(1.0f);
+        Vec3 look = mc.player.getViewVector(1.0f);
+
+        CursorInfo best = null;
+        double bestDist = Double.MAX_VALUE;
+
+        for (ScreenBlockEntity screen : ScreenBlockEntity.getClientScreens()) {
+            if (screen.getLevel() != mc.level) continue;
+
+            // Only trust a screen that is still the live block entity at its own position.
+            // setRemoved is the sole cleanup path, so if it ever fails to fire the stale entry
+            // would keep winning the raycast from wherever the block used to be.
+            if (screen.isRemoved() || mc.level.getBlockEntity(screen.getBlockPos()) != screen) {
+                ScreenBlockEntity.forgetClientScreen(screen);
+                continue;
+            }
+
+            for (int i = 0; i < screen.screenCount(); i++) {
+                ScreenData data = screen.getScreen(i);
+                if (data == null || data.browser == null) continue;
+
+                BlockPos bp = screen.getBlockPos();
+                double bx = bp.getX(), by = bp.getY(), bz = bp.getZ();
+                float w = data.size.x, h = data.size.y;
+
+                Vector3d N = data.side.normal;
+                Vector3d R = data.side.right;
+                Vector3d U = data.side.up;
+
+                double cx, cy, cz;
+                switch (data.side) {
+                    case NORTH -> { cx = bx + 1 - w / 2; cy = by + h / 2; cz = bz; }
+                    case SOUTH -> { cx = bx + w / 2; cy = by + h / 2; cz = bz + 1; }
+                    case WEST ->  { cx = bx; cy = by + h / 2; cz = bz + w / 2; }
+                    case EAST ->  { cx = bx + 1; cy = by + h / 2; cz = bz + 1 - w / 2; }
+                    case BOTTOM ->{ cx = bx + w / 2; cy = by; cz = bz + h / 2; }
+                    case TOP ->   { cx = bx + w / 2; cy = by + 1; cz = bz + h / 2; }
+                    default -> { cx = bx; cy = by; cz = bz; }
+                }
+
+                double ox = origin.x, oy = origin.y, oz = origin.z;
+                double dx = look.x, dy = look.y, dz = look.z;
+
+                double nd = dx * N.x + dy * N.y + dz * N.z;
+                if (nd >= 0) continue;
+
+                double t = ((cx - ox) * N.x + (cy - oy) * N.y + (cz - oz) * N.z) / nd;
+                if (t <= 0) continue;
+
+                double px = ox + t * dx;
+                double py = oy + t * dy;
+                double pz = oz + t * dz;
+
+                double lu = (px - cx) * R.x + (py - cy) * R.y + (pz - cz) * R.z;
+                double lv = (px - cx) * U.x + (py - cy) * U.y + (pz - cz) * U.z;
+
+                if (Math.abs(lu) > w / 2 || Math.abs(lv) > h / 2) continue;
+
+                if (t < bestDist) {
+                    bestDist = t;
+
+                    double localX = px - bx;
+                    double localY = py - by;
+                    double localZ = pz - bz;
+
+                    if (best == null) best = new CursorInfo();
+                    best.pos = bp;
+                    best.side = data.side;
+                    best.localX = localX;
+                    best.localY = localY;
+                    best.localZ = localZ;
+                    best.blockEntity = screen;
+                    best.screenData = data;
+
+                    Vector2i pixelPos = new Vector2i();
+                    screen.hitToScreenCoords(data, localX, localY, localZ, pixelPos);
+                    best.pixelX = pixelPos.x;
+                    best.pixelY = pixelPos.y;
+                }
+            }
+        }
+
+        if (best != null) {
+            long now = System.currentTimeMillis();
+            if (currentCursor == null ||
+                !currentCursor.pos.equals(best.pos) ||
+                currentCursor.pixelX != best.pixelX ||
+                currentCursor.pixelY != best.pixelY) {
+                if (now - lastMoveTime > 16) {
+                    MCEFHelper.sendMouseMove(best.screenData.browser, best.pixelX, best.pixelY, false);
+                    lastMoveTime = now;
+                }
+            }
+            currentCursor = best;
+        } else {
+            if (currentCursor != null) {
+                if (leftButtonPressed) {
+                    releaseLeftButton();
+                }
+                sendMouseLeave(mc);
+                currentCursor = null;
+            }
+        }
+    }
+
+    public static void handleLeftClick(Minecraft mc) {
+        if (mc.level == null || mc.player == null) return;
+        if (!cursorVisible) return;
+        if (currentCursor == null || currentCursor.screenData == null) return;
+
+        boolean isDown = mc.options.keyAttack.isDown();
+        
+        if (isDown && !leftButtonPressed) {
+            // Mouse button just pressed down
+            leftButtonPressed = true;
+            long now = System.currentTimeMillis();
+            int clickCount = (now - currentCursor.screenData.lastClickTime < 500) ? 2 : 1;
+            currentCursor.screenData.lastClickTime = now;
+            ClientInputHandler.send(ScreenInputPayload.mouseDown(currentCursor.pos,
+                    currentCursor.side.id, currentCursor.pixelX, currentCursor.pixelY, InputConstants.MOUSE_BUTTON_LEFT, clickCount));
+        } else if (!isDown && leftButtonPressed) {
+            // Mouse button just released
+            releaseLeftButton();
+        }
+        
+    }
+
+    private static void releaseLeftButton() {
+        if (leftButtonPressed && currentCursor != null && currentCursor.screenData != null) {
+            ClientInputHandler.send(ScreenInputPayload.mouseUp(currentCursor.pos,
+                    currentCursor.side.id, currentCursor.pixelX, currentCursor.pixelY, InputConstants.MOUSE_BUTTON_LEFT));
+        }
+        leftButtonPressed = false;
+    }
+
+    public static void handleScroll(double delta) {
+        if (!cursorVisible) return;
+        if (currentCursor == null || currentCursor.screenData == null) return;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null) return;
+
+        if (mc.player.isShiftKeyDown()) {
+            ClientInputHandler.send(ScreenInputPayload.scroll(currentCursor.pos,
+                    currentCursor.side.id, currentCursor.pixelX, currentCursor.pixelY, -delta * 4));
+        } else if (mc.hasControlDown()) {
+            // Ctrl + scroll: zoom browser page
+            ScreenData data = currentCursor.screenData;
+            double step = 0.1;
+            if (delta > 0) {
+                data.zoomLevel = Math.min(5.0, data.zoomLevel + step);
+            } else {
+                data.zoomLevel = Math.max(0.2, data.zoomLevel - step);
+            }
+            // Inject zoom via JavaScript
+            int zoomPercent = (int) (data.zoomLevel * 100);
+            String js = "document.body.style.zoom='" + zoomPercent + "%'";
+            MCEFHelper.injectJavascript(data.browser, js);
+        }
+    }
+
+    public static void clear() {
+        if (leftButtonPressed) {
+            releaseLeftButton();
+        }
+        currentCursor = null;
+    }
+
+    private static void sendMouseLeave(Minecraft mc) {
+        if (currentCursor == null || currentCursor.screenData == null) return;
+        MCEFHelper.sendMouseMove(currentCursor.screenData.browser, -1, -1, true);
+    }
+}
